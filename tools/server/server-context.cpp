@@ -2709,6 +2709,16 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
+    // target-state buffers of evicted checkpoints: a fresh one costs a page fault per 4 KiB when it is first filled
+    std::vector<common_state_data> ckpt_free;
+
+    // only called on a checkpoint about to be erased: sole owner, and every checkpoint is created non-const
+    void ckpt_recycle(const std::shared_ptr<const common_prompt_checkpoint> & ckpt) {
+        if (ckpt && ckpt.use_count() == 1 && ckpt_free.size() < 4 && ckpt->data_tgt.capacity() > 0) {
+            ckpt_free.push_back(std::move(const_cast<common_prompt_checkpoint &>(*ckpt).data_tgt));
+        }
+    }
+
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
@@ -2724,6 +2734,7 @@ private:
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+                ckpt_recycle(*it);
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
             }
@@ -2739,6 +2750,7 @@ private:
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+            ckpt_recycle(slot.prompt.checkpoints.front());
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
@@ -2748,6 +2760,7 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                    ckpt_recycle(*it);
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
                     ++it;
@@ -2757,6 +2770,11 @@ private:
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
+
+        if (!ckpt_free.empty()) {
+            cur.data_tgt = std::move(ckpt_free.back());
+            ckpt_free.pop_back();
+        }
 
         cur.id_task = id_task;
 
