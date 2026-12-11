@@ -1341,6 +1341,30 @@ std::string common_chat_template_generation_prompt_impl(
     return gen_prompt.substr(prefix_len);
 }
 
+std::string common_chat_template_generation_prompt_from_prompt(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::string & gen_prompt) {
+    GGML_ASSERT(inputs.add_generation_prompt && inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE);
+
+    autoparser::generation_params params = inputs;
+    params.add_generation_prompt = false;
+    const std::string no_gen_prompt = common_chat_template_direct_apply_impl(tmpl, params).str();
+
+    size_t prefix_len = 0;
+    const size_t min_size = std::min(no_gen_prompt.size(), gen_prompt.size());
+    while (prefix_len < min_size && no_gen_prompt[prefix_len] == gen_prompt[prefix_len]) {
+        prefix_len++;
+    }
+    std::string res = gen_prompt.substr(prefix_len);
+
+    static const bool verify = getenv("LLAMA_GEN_PROMPT_VERIFY") != nullptr;
+    if (verify) {
+        GGML_ASSERT(res == common_chat_template_generation_prompt_impl(tmpl, inputs) && "generation prompt shortcut differs");
+    }
+    return res;
+}
+
 std::string common_chat_template_generation_prompt(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs) {

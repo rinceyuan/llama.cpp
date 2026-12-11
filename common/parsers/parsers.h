@@ -39,6 +39,13 @@ std::string common_chat_template_generation_prompt_impl(
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
 
+// same as common_chat_template_generation_prompt_impl, given the prompt already rendered for inputs that have
+// add_generation_prompt set and no continuation: only the prompt without the generation prompt is rendered
+std::string common_chat_template_generation_prompt_from_prompt(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::string & gen_prompt);
+
 bool is_lfm2_template(const std::string & src);
 
 bool is_inkling_template(const std::string & src);

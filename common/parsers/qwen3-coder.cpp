@@ -7,7 +7,13 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    // the generation prompt is found by rendering with and without it; with these inputs the rendering with it
+    // is exactly data.prompt, so reuse it instead of rendering the whole conversation a third time
+    if (inputs.add_generation_prompt && inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE) {
+        data.generation_prompt = common_chat_template_generation_prompt_from_prompt(tmpl, inputs, data.prompt.str());
+    } else {
+        data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    }
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
 
     auto supports_reasoning = tmpl.source().find("<think>") != std::string::npos;
