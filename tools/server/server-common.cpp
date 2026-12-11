@@ -11,6 +11,7 @@
 
 #include "server-common.h"
 
+#include <array>
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
@@ -373,6 +374,19 @@ static inline bool is_base64(uint8_t c) {
     return (isalnum(c) || (c == '+') || (c == '/'));
 }
 
+// (uint8_t) base64_chars.find(c) for every byte: the index in the alphabet, npos truncated to 255 otherwise
+static const std::array<uint8_t, 256> & base64_lut() {
+    static const std::array<uint8_t, 256> lut = [] {
+        std::array<uint8_t, 256> t;
+        t.fill(255);
+        for (size_t k = 0; k < base64_chars.size(); ++k) {
+            t[(uint8_t) base64_chars[k]] = (uint8_t) k;
+        }
+        return t;
+    }();
+    return lut;
+}
+
 static inline raw_buffer base64_decode(const std::string & encoded_string) {
     int i = 0;
     int j = 0;
@@ -384,12 +398,15 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
     uint8_t char_array_3[3];
 
     raw_buffer ret;
+    ret.reserve(encoded_string.size() / 4 * 3 + 3);
+
+    const auto & lut = base64_lut();
 
     while (in_len-- && (encoded_string[in_] != '=') && is_base64(encoded_string[in_])) {
         char_array_4[i++] = encoded_string[in_]; in_++;
         if (i == 4) {
             for (i = 0; i < 4; i++) {
-                char_array_4[i] = base64_chars.find(char_array_4[i]);
+                char_array_4[i] = lut[char_array_4[i]];
             }
 
             char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
@@ -410,7 +427,7 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
         }
 
         for (j = 0; j < 4; j++) {
-            char_array_4[j] = base64_chars.find(char_array_4[j]);
+            char_array_4[j] = lut[char_array_4[j]];
         }
 
         char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
