@@ -15,6 +15,11 @@
 
 #include "hash/hash.h"
 
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
 #include <algorithm>
 #include <cmath>
 #include <cinttypes>
@@ -430,9 +435,47 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
                                       const mtmd_helper_video_init_params & params);
 static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string & id);
 
+// still images already decoded, so a client resending its whole history does not hash and decode them again
+// an entry is only used for the very same bytes, which take the very same path below
+namespace {
+struct img_decode_entry {
+    std::vector<unsigned char> bytes;
+    std::string                id;
+    int                        nx = 0;
+    int                        ny = 0;
+    std::vector<unsigned char> pixels;
+};
+
+std::mutex g_img_decode_mutex;
+std::unordered_map<size_t, std::shared_ptr<const img_decode_entry>> g_img_decode_cache;
+size_t g_img_decode_bytes = 0;
+constexpr size_t IMG_DECODE_CACHE_MAX_BYTES = 1ull << 30;
+
+size_t img_decode_key(const unsigned char * buf, size_t len) {
+    return std::hash<std::string_view>{}(std::string_view((const char *) buf, len));
+}
+} // namespace
+
 static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_context * ctx, const char * fname,
                                                                const unsigned char * buf, size_t len, bool placeholder,
                                                                mtmd_helper_init_opt opt) {
+    const bool decode_cacheable = !placeholder && buf != nullptr && len > 0;
+    if (decode_cacheable) {
+        std::shared_ptr<const img_decode_entry> e;
+        {
+            std::lock_guard<std::mutex> lock(g_img_decode_mutex);
+            auto it = g_img_decode_cache.find(img_decode_key(buf, len));
+            if (it != g_img_decode_cache.end()) {
+                e = it->second;
+            }
+        }
+        if (e && e->bytes.size() == len && std::memcmp(e->bytes.data(), buf, len) == 0) {
+            mtmd_bitmap * cached = mtmd_bitmap_init(e->nx, e->ny, e->pixels.data());
+            mtmd_bitmap_set_id(cached, e->id.c_str());
+            return {cached, nullptr};
+        }
+    }
+
     // calculate the hash if needed
     std::string id;
     mtmd_bitmap * result = nullptr;
@@ -465,6 +508,27 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         if (data) {
             result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
             mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+            if (decode_cacheable && !id.empty()) {
+                auto e = std::make_shared<img_decode_entry>();
+                e->bytes.assign(buf, buf + len);
+                e->id = id;
+                e->nx = nx;
+                e->ny = ny;
+                e->pixels.assign(data, data + (size_t) nx * ny * 3);
+                const size_t e_bytes = e->bytes.size() + e->pixels.size();
+
+                std::lock_guard<std::mutex> lock(g_img_decode_mutex);
+                if (g_img_decode_bytes + e_bytes > IMG_DECODE_CACHE_MAX_BYTES) {
+                    g_img_decode_cache.clear();
+                    g_img_decode_bytes = 0;
+                }
+                auto & slot = g_img_decode_cache[img_decode_key(buf, len)];
+                if (slot) {
+                    g_img_decode_bytes -= slot->bytes.size() + slot->pixels.size();
+                }
+                slot = std::move(e);
+                g_img_decode_bytes += e_bytes;
+            }
             stbi_image_free(data);
             return {result, nullptr};
         }

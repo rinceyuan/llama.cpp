@@ -914,18 +914,18 @@ struct mtmd_image_f32 {
         nx_ = size.width;
         ny_ = size.height;
         if (is_placeholder) {
-            buf.clear();
+            buf_p.reset();
         } else {
             if (is_audio) {
-                buf.resize((size_t) nx_ * (size_t) ny_);
+                mut_buf().resize((size_t) nx_ * (size_t) ny_);
             } else {
-                buf.resize((size_t) nx_ * (size_t) ny_ * 3);
+                mut_buf().resize((size_t) nx_ * (size_t) ny_ * 3);
             }
         }
     }
 
     void cpy_buf(const std::vector<float> & new_buf) {
-        buf = new_buf;
+        buf_p = std::make_shared<std::vector<float>>(new_buf);
     }
 
     void from_u8(const mtmd_image_u8 & img) {
@@ -933,13 +933,14 @@ struct mtmd_image_f32 {
         nx_ = size.width;
         ny_ = size.height;
         if (img.is_placeholder()) {
-            buf.clear();
+            buf_p.reset();
             return; // no-op
         }
-        buf.resize(img.n_elements());
+        auto & b = mut_buf();
+        b.resize(img.n_elements());
         const auto & u8_buf = img.get_ro_buf();
         for (size_t i = 0; i < img.n_elements(); ++i) {
-            buf[i] = (float) u8_buf[i] / 255.0f;
+            b[i] = (float) u8_buf[i] / 255.0f;
         }
     }
 
@@ -951,10 +952,11 @@ struct mtmd_image_f32 {
         if (is_placeholder()) {
             return; // no-op
         }
+        auto & b = mut_buf();
         for (size_t i = 0; i < n_pixels(); ++i) {
-            buf[i * 3 + 0] = (buf[i * 3 + 0] - mean[0]) / std[0];
-            buf[i * 3 + 1] = (buf[i * 3 + 1] - mean[1]) / std[1];
-            buf[i * 3 + 2] = (buf[i * 3 + 2] - mean[2]) / std[2];
+            b[i * 3 + 0] = (b[i * 3 + 0] - mean[0]) / std[0];
+            b[i * 3 + 1] = (b[i * 3 + 1] - mean[1]) / std[1];
+            b[i * 3 + 2] = (b[i * 3 + 2] - mean[2]) / std[2];
         }
     }
 
@@ -962,20 +964,31 @@ struct mtmd_image_f32 {
         if (is_placeholder()) {
             throw std::runtime_error("this mtmd_image_f32 is a placeholder");
         }
-        return buf;
+        return *buf_p;
     }
 
     // note to contributors: NEVER add a get_rw_buf(), it is a DANGEROUS pattern
 
     bool is_placeholder() const {
-        return buf.empty();
+        return !buf_p || buf_p->empty();
     }
 
     void serialize(struct mtmd_serialization & ser) const;
     void deserialize(struct mtmd_serialization & ser);
 
   private:
-    std::vector<float> buf;
+    // shared by the copies of an image, a writer first takes its own copy (mut_buf): an image chunk is copied
+    // several times on its way into the server's prompt, each copy now costs a reference instead of the pixels
+    std::shared_ptr<std::vector<float>> buf_p;
+
+    std::vector<float> & mut_buf() {
+        if (!buf_p) {
+            buf_p = std::make_shared<std::vector<float>>();
+        } else if (buf_p.use_count() > 1) {
+            buf_p = std::make_shared<std::vector<float>>(*buf_p);
+        }
+        return *buf_p;
+    }
     int nx_ = 0;
     int ny_ = 0;
 
