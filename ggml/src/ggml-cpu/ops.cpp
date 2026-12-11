@@ -12722,10 +12722,11 @@ void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
-    const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
-    const ggml_tensor * w = dst->src[2]; // weights
-    const ggml_tensor * m = dst->src[3]; // mask
+    const ggml_tensor * q      = dst->src[0];
+    const ggml_tensor * k      = dst->src[1];
+    const ggml_tensor * w      = dst->src[2]; // weights
+    const ggml_tensor * m      = dst->src[3]; // mask
+    const ggml_tensor * k_idxs = dst->src[4]; // optional K row indices
 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
@@ -12753,7 +12754,8 @@ void ggml_compute_forward_lightning_indexer(
     const int n_head    = q->ne[1];
     const int n_tokens  = q->ne[2];
     const int n_stream  = q->ne[3];
-    const int n_kv      = k->ne[2];
+    const int n_kv      = dst->ne[0];
+    const int32_t * k_idxs_data = k_idxs ? (const int32_t *) k_idxs->data : nullptr;
 
     ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
     GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
@@ -12778,7 +12780,8 @@ void ggml_compute_forward_lightning_indexer(
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
+                const int64_t ik_row = k_idxs_data ? (int64_t) k_idxs_data[ik] : (int64_t) ik;
+                char * k_row = (char *) k->data + ik_row*nbk2 + s*nbk3;
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
                 } else {

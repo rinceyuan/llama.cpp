@@ -2528,6 +2528,15 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // optional k_idxs: [n_kv, 1, 1, 1] (GGML_TYPE_I32, contiguous) mapping output slot i -> k row k_idxs[i]
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_indexed(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * k_idxs);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.
