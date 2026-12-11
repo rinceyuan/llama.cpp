@@ -1592,7 +1592,7 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + 2*cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -1648,11 +1648,59 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    // a reader may still read these rows
+    // wait for any prior async write or read on these rows
+    if (ev_h_nextn_written_recorded) {
+        ggml_backend_event_synchronize(ev_h_nextn_written.get());
+    }
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    return true;
+}
+
+bool llama_context::copy_h_nextn_rows(int64_t dst_row0, llama_context * ctx_src, int64_t src_row0, int64_t n_rows) {
+    if (ctx_src == nullptr) {
+        ctx_src = this;
+    }
+    if (h_nextn_dev == nullptr || ctx_src->h_nextn_dev == nullptr ||
+        h_nextn_backend == nullptr || ctx_src->h_nextn_backend == nullptr) {
+        return false;
+    }
+    if (h_nextn_dev->ne[0] != ctx_src->h_nextn_dev->ne[0]) {
+        return false;
+    }
+    if (n_rows < 0 || dst_row0 < 0 || src_row0 < 0 ||
+        dst_row0 + n_rows > h_nextn_dev->ne[1] ||
+        src_row0 + n_rows > ctx_src->h_nextn_dev->ne[1]) {
+        return false;
+    }
+    if (n_rows == 0 || (ctx_src == this && dst_row0 == src_row0)) {
+        return true;
+    }
+    if (ev_h_nextn_read_recorded) {
+        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+
+    const size_t row_bytes = h_nextn_dev->nb[1];
+    std::vector<uint8_t> tmp_buf(4 * ggml_tensor_overhead());
+    ggml_init_params init_params = {
+        /*.mem_size   =*/ tmp_buf.size(),
+        /*.mem_buffer =*/ tmp_buf.data(),
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx_tmp = ggml_init(init_params);
+
+    ggml_tensor * t_src = ggml_view_2d(ctx_tmp, ctx_src->h_nextn_dev, ctx_src->h_nextn_dev->ne[0], n_rows, row_bytes, src_row0 * row_bytes);
+    ggml_tensor * t_dst = ggml_view_2d(ctx_tmp, h_nextn_dev,          h_nextn_dev->ne[0],          n_rows, row_bytes, dst_row0 * row_bytes);
+    t_src->buffer = ctx_src->h_nextn_dev->buffer;
+    t_dst->buffer = h_nextn_dev->buffer;
+
+    ggml_backend_tensor_copy_async(ctx_src->h_nextn_backend, h_nextn_backend, t_src, t_dst);
+    ggml_free(ctx_tmp);
+
+    ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+    ev_h_nextn_written_recorded = true;
     return true;
 }
 
@@ -2366,7 +2414,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            if (state_backend && std::strncmp(ggml_backend_name(state_backend), "CUDA", 4) == 0) {
+                ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+            } else {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            }
         } else {
             state_src->synchronize();
         }
@@ -4785,6 +4837,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+bool llama_copy_embeddings_nextn_rows(llama_context * ctx_dst, int64_t dst_row0, llama_context * ctx_src, int64_t src_row0, int64_t n_rows) {
+    return ctx_dst->copy_h_nextn_rows(dst_row0, ctx_src, src_row0, n_rows);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
