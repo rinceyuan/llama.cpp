@@ -7,6 +7,7 @@
 
 #include "unicode.h"
 
+#include <mutex>
 #include <algorithm>
 #include <cassert>
 #include <cctype>
@@ -2105,6 +2106,14 @@ struct fragment_buffer_variant {
 };
 
 struct llama_vocab::impl {
+    // BPE results of long raw-text fragments: a chat client resends its whole history, whose fragments repeat
+    // a BPE session's result depends on the fragment text alone, see llm_tokenizer_bpe_session::tokenize
+    static constexpr size_t BPE_CACHE_MIN_TEXT  = 256;
+    static constexpr size_t BPE_CACHE_MAX_BYTES = 512ull << 20;
+    mutable std::mutex bpe_cache_mutex;
+    mutable std::unordered_map<std::string, std::vector<llama_token>> bpe_cache;
+    mutable size_t bpe_cache_bytes = 0;
+
     uint32_t n_token_types = 0; // for BERT-style token types
 
     std::string tokenizer_model;
@@ -3887,13 +3896,53 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 const llm_tokenizer_bpe * tok_bpe = static_cast<const llm_tokenizer_bpe *>(tokenizer.get());
 
                 std::unique_ptr<llm_tokenizer_bpe_session> session;
+                bool bpe_cacheable = false;
                 if (vocab.get_tokenizer_model() == "hybriddna") {
                     session = std::make_unique<llm_tokenizer_hybriddna_session>(vocab, *tok_bpe);
                 } else if (vocab.get_tokenizer_model() == "whitespace") {
                     session = std::make_unique<llm_tokenizer_whitespace_session>(vocab, *tok_bpe);
                 } else {
                     session = std::make_unique<llm_tokenizer_bpe_session>(vocab, *tok_bpe);
+                    bpe_cacheable = true;
                 }
+
+                static const bool bpe_cache_verify = getenv("LLAMA_TOKENIZE_CACHE_VERIFY") != nullptr;
+                auto tokenize_fragment = [&](const std::string & text) {
+                    if (!bpe_cacheable || text.size() < BPE_CACHE_MIN_TEXT) {
+                        session->tokenize(text, output);
+                        return;
+                    }
+                    std::vector<llama_token> hit;
+                    bool found = false;
+                    {
+                        std::lock_guard<std::mutex> lock(bpe_cache_mutex);
+                        auto it = bpe_cache.find(text);
+                        if (it != bpe_cache.end()) {
+                            if (!bpe_cache_verify) {
+                                output.insert(output.end(), it->second.begin(), it->second.end());
+                                return;
+                            }
+                            hit   = it->second;
+                            found = true;
+                        }
+                    }
+                    const size_t n0 = output.size();
+                    session->tokenize(text, output);
+                    std::vector<llama_token> toks(output.begin() + n0, output.end());
+                    if (found) {
+                        GGML_ASSERT(hit == toks && "BPE cache out of step with the tokenizer");
+                        return;
+                    }
+                    const size_t e_bytes = text.size() + toks.size()*sizeof(llama_token);
+                    std::lock_guard<std::mutex> lock(bpe_cache_mutex);
+                    if (bpe_cache_bytes + e_bytes > BPE_CACHE_MAX_BYTES) {
+                        bpe_cache.clear();
+                        bpe_cache_bytes = 0;
+                    }
+                    if (bpe_cache.emplace(text, std::move(toks)).second) {
+                        bpe_cache_bytes += e_bytes;
+                    }
+                };
 
                 if (add_special) {
                     session->append_bos(output);
@@ -3915,7 +3964,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-                        session->tokenize(text, output);
+                        tokenize_fragment(text);
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         session->append(fragment.token, output);
                     }
