@@ -450,6 +450,7 @@ class common_chat_session {
     const common_chat_prompt & prompt() const { return prompt_parts; }
     common_chat_format       format()   const { return parser_params.format; }
     const common_chat_msg &  msg()      const { return result; }
+    const common_chat_input & raw_input() const { return input; } // generation prompt plus everything fed so far
     const common_peg_arena & parser()   const { return parser_params.parser; }
     const std::string &      media_marker() const { return media_marker_text; }
 

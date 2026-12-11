@@ -140,6 +140,7 @@ struct task_result_state {
     common_chat_msg chat_msg;
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
+    bool warned_parse_regression = false; // log a held partial regression once per generation
 
     // for OpenAI Responses and Anthropic streaming API:
     // track output item / content block state across chunks

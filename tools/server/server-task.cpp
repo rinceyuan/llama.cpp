@@ -148,6 +148,110 @@ json task_params::to_json(bool only_metrics) const {
 //
 // task_result_state
 //
+
+// Qwen-style XML tool calls of the raw output, read leniently: any function name, any argument names and order,
+// string values. Only used when the strict parser drops tool calls it had already streamed.
+static std::vector<common_chat_tool_call> lenient_xml_tool_calls(const std::string & text) {
+    std::vector<common_chat_tool_call> out;
+    auto trim = [](std::string s) {
+        const size_t a = s.find_first_not_of(" \t\r\n");
+        const size_t b = s.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+
+    // tool calls written inside the reasoning are not real
+    size_t pos = 0;
+    const size_t think_end = text.rfind("</think>");
+    if (think_end != std::string::npos) {
+        pos = think_end + strlen("</think>");
+    }
+
+    while (true) {
+        const size_t f = text.find("<function=", pos);
+        if (f == std::string::npos) {
+            break;
+        }
+        const size_t name_end = text.find('>', f);
+        if (name_end == std::string::npos) {
+            break;
+        }
+        const size_t body_end = text.find("</function>", name_end);
+        const std::string body = text.substr(name_end + 1, body_end == std::string::npos ? std::string::npos : body_end - name_end - 1);
+
+        json args = json::object();
+        size_t q = 0;
+        while (true) {
+            const size_t a = body.find("<parameter=", q);
+            if (a == std::string::npos) {
+                break;
+            }
+            const size_t ae = body.find('>', a);
+            if (ae == std::string::npos) {
+                break;
+            }
+            const std::string key = trim(body.substr(a + strlen("<parameter="), ae - a - strlen("<parameter=")));
+            size_t vs = ae + 1;
+            if (vs < body.size() && body[vs] == '\n') {
+                ++vs;
+            }
+            const size_t ve = body.find("</parameter>", vs);
+            std::string val = body.substr(vs, ve == std::string::npos ? std::string::npos : ve - vs);
+            if (!val.empty() && val.back() == '\n') {
+                val.pop_back();
+            }
+            if (!key.empty()) {
+                args[key] = val;
+            }
+            if (ve == std::string::npos) {
+                break;
+            }
+            q = ve + strlen("</parameter>");
+        }
+
+        common_chat_tool_call tc;
+        tc.name      = trim(text.substr(f + strlen("<function="), name_end - f - strlen("<function=")));
+        tc.arguments = args.dump();
+        if (!tc.name.empty()) {
+            out.push_back(std::move(tc));
+        }
+        if (body_end == std::string::npos) {
+            break;
+        }
+        pos = body_end + strlen("</function>");
+    }
+    return out;
+}
+
+// the final message when the strict parse contradicts what was already streamed: keep the streamed text,
+// recover the tool calls from the raw output, or keep the streamed ones
+static common_chat_msg repair_final_chat_msg(const common_chat_msg & prv, const common_chat_msg & cur, const std::string & raw) {
+    common_chat_msg msg = cur;
+    if (!string_starts_with(msg.reasoning_content, prv.reasoning_content)) {
+        msg.reasoning_content = prv.reasoning_content;
+    }
+    if (!string_starts_with(msg.content, prv.content)) {
+        msg.content = prv.content;
+    }
+    if (msg.tool_calls.size() < prv.tool_calls.size()) {
+        auto calls = lenient_xml_tool_calls(raw);
+        msg.tool_calls = calls.size() >= prv.tool_calls.size() ? std::move(calls) : prv.tool_calls;
+    }
+    return msg;
+}
+
+static std::string chat_parse_raw_tail(const std::string & raw, size_t n) {
+    std::string tail = raw.size() > n ? raw.substr(raw.size() - n) : raw;
+    std::string out;
+    out.reserve(tail.size());
+    for (char c : tail) {
+        if (c == '\n') {
+            out += "\\n";
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
 task_result_state::task_result_state(common_chat_session session)
     : chat_session(std::move(session))
     , chat_msg(chat_session.msg())
@@ -162,11 +266,42 @@ common_chat_msg task_result_state::update_chat_msg(
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
     auto msg_prv_copy = chat_msg;
-    auto new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
+    common_chat_msg new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
     if (!new_msg.empty()) {
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
+
+        // A parse that contradicts what was already streamed (fewer tool calls, text that no longer extends the
+        // sent text) cannot be sent as a diff. Throwing would end the stream, and a client retrying the same
+        // request would hit it again, so hold partial updates until the output parses consistently again and
+        // repair the final message instead.
+        std::vector<common_chat_msg_diff> all_diffs;
+        try {
+            all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, new_msg);
+        } catch (const std::exception & e) {
+            std::string err = e.what();
+            err = err.substr(0, err.find('\n'));
+            const std::string & raw = chat_session.raw_input().text;
+            if (is_partial) {
+                if (!warned_parse_regression) {
+                    warned_parse_regression = true;
+                    SRV_WRN("holding a partial update that contradicts the streamed message (%s), raw tail: '%s'\n",
+                            err.c_str(), chat_parse_raw_tail(raw, 600).c_str());
+                }
+                return chat_msg;
+            }
+            common_chat_msg repaired = repair_final_chat_msg(msg_prv_copy, new_msg, raw);
+            repaired.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
+            try {
+                all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, repaired);
+                new_msg   = std::move(repaired);
+            } catch (const std::exception &) {
+                all_diffs.clear();
+                new_msg = msg_prv_copy;
+            }
+            SRV_WRN("final message contradicted the streamed one (%s), sent %zu tool call(s) instead, raw tail: '%s'\n",
+                    err.c_str(), new_msg.tool_calls.size(), chat_parse_raw_tail(raw, 1200).c_str());
+        }
         chat_msg = new_msg;
-        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
 
         if (!filter_tool_calls) {
             diffs = std::move(all_diffs);
