@@ -17,6 +17,7 @@
 #include "jinja/caps.h"
 #include "peg-parser.h"
 
+#include <mutex>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1341,11 +1342,73 @@ std::string common_chat_template_generation_prompt_impl(
     return gen_prompt.substr(prefix_len);
 }
 
+// The generation prompt rendered for a short conversation: the last user message and the last message.
+// The suffix a template appends for add_generation_prompt normally does not depend on the earlier history,
+// so this avoids rendering the whole conversation once more. Returns false when it cannot be computed.
+static bool common_chat_generation_prompt_short(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    std::string & out) {
+    if (!inputs.messages.is_array() || inputs.messages.empty()) {
+        return false;
+    }
+    const auto & msgs = inputs.messages;
+    size_t last_user = msgs.size();
+    for (size_t i = msgs.size(); i-- > 0;) {
+        if (msgs[i].is_object() && msgs[i].value("role", "") == "user") {
+            last_user = i;
+            break;
+        }
+    }
+    json short_msgs = json::array();
+    if (last_user < msgs.size()) {
+        short_msgs.push_back(msgs[last_user]);
+    }
+    if (last_user != msgs.size() - 1) {
+        short_msgs.push_back(msgs.back());
+    }
+    try {
+        autoparser::generation_params params = inputs;
+        params.messages = std::move(short_msgs);
+        out = common_chat_template_generation_prompt_impl(tmpl, params);
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+// LLAMA_GEN_PROMPT_SHORT: off, shadow (default: compute both, use the full one, log how often they agree), on
+static int common_chat_gen_prompt_short_mode() {
+    static const int mode = [] {
+        const char * v = getenv("LLAMA_GEN_PROMPT_SHORT");
+        if (v == nullptr || std::string(v) == "shadow") {
+            return 1;
+        }
+        return std::string(v) == "on" ? 2 : 0;
+    }();
+    return mode;
+}
+
+static std::string common_chat_escape_for_log(const std::string & s) {
+    std::string out;
+    for (char c : s.substr(0, 200)) {
+        out += c == '\n' ? std::string("\\n") : std::string(1, c);
+    }
+    return out;
+}
+
 std::string common_chat_template_generation_prompt_from_prompt(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
     const std::string & gen_prompt) {
     GGML_ASSERT(inputs.add_generation_prompt && inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE);
+
+    const int short_mode = common_chat_gen_prompt_short_mode();
+    std::string short_res;
+    const bool short_ok = short_mode != 0 && common_chat_generation_prompt_short(tmpl, inputs, short_res);
+    if (short_mode == 2 && short_ok) {
+        return short_res;
+    }
 
     autoparser::generation_params params = inputs;
     params.add_generation_prompt = false;
@@ -1357,6 +1420,26 @@ std::string common_chat_template_generation_prompt_from_prompt(
         prefix_len++;
     }
     std::string res = gen_prompt.substr(prefix_len);
+
+    if (short_mode == 1) {
+        static std::mutex mtx;
+        static uint64_t n_match = 0, n_mismatch = 0, n_error = 0;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!short_ok) {
+            ++n_error;
+        } else if (short_res == res) {
+            ++n_match;
+        } else {
+            ++n_mismatch;
+            LOG_WRN("gen-prompt shortcut mismatch: full='%s' short='%s'\n",
+                    common_chat_escape_for_log(res).c_str(), common_chat_escape_for_log(short_res).c_str());
+        }
+        const uint64_t n = n_match + n_mismatch + n_error;
+        if (n == 1 || n % 50 == 0 || !short_ok || short_res != res) {
+            LOG_INF("gen-prompt shortcut shadow: %llu match, %llu mismatch, %llu error\n",
+                    (unsigned long long) n_match, (unsigned long long) n_mismatch, (unsigned long long) n_error);
+        }
+    }
 
     static const bool verify = getenv("LLAMA_GEN_PROMPT_VERIFY") != nullptr;
     if (verify) {
