@@ -170,6 +170,16 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                 if (!optional_args.empty()) {
                     args = args + p.zero_or_more(p.choice(optional_args));
                 }
+                if (!include_grammar) {
+                    // Without the grammar nothing makes the model put the required arguments first, it often
+                    // follows the schema's property order instead (edit: new_str, old_str, path). The strict
+                    // rule then rejects a call it had already reported while partial, so accept any order.
+                    std::vector<common_peg_parser> all_args = required_args;
+                    all_args.insert(all_args.end(), optional_args.begin(), optional_args.end());
+                    if (!all_args.empty()) {
+                        args = p.zero_or_more(p.choice(all_args));
+                    }
+                }
 
                 auto opener = p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">");
                 auto body   = p.literal("\n") + p.tool_args(args) + p.tool_close(p.literal("</function>\n"));
