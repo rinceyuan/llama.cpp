@@ -103,26 +103,248 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     // the dependent grid reads indices, signal once the row is complete
     ggml_cuda_pdl_lc();
 }
+
+static constexpr int FLASH_ATTN_COMPACT_CHUNKS = 64;
+
+// Pass 1 of multi-block sparse mask compaction: count finite entries per chunk with zero loop barriers
+template <int ncols1, bool oob>
+__launch_bounds__(256, 1)
+static __global__ void flash_attn_mask_count_chunks(
+        const half * mask_ptr, int32_t * chunk_counts_ptr,
+        const int ne30, const int n_queries, const int chunk_size,
+        const int64_t s31, const int64_t s33) {
+    ggml_cuda_pdl_sync();
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int values_per_lane = 8;
+    const int tid      = threadIdx.x;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
+    const int chunk_id = blockIdx.x;
+    const int group    = blockIdx.y;
+    const int sequence = blockIdx.z;
+
+    const int q0 = group*ncols1;
+    const int q1 = min(q0 + ncols1, n_queries);
+
+    const int c0 = chunk_id * chunk_size;
+    const int c1 = min(c0 + chunk_size, ne30);
+
+    const half * mask = mask_ptr + sequence*s33 + q0*s31;
+
+    int warp_count = 0;
+    for (int i0 = c0; i0 < c1; i0 += blockDim.x*values_per_lane) {
+#pragma unroll
+        for (int item = 0; item < values_per_lane; ++item) {
+            const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+            bool selected = false;
+            if (i < c1) {
+#pragma unroll
+                for (int q = 0; q < ncols1; ++q) {
+                    selected |= (!oob || q < q1 - q0) && isfinite(__half2float(mask[q*s31 + i]));
+                }
+            }
+            warp_count += ggml_cuda_popc(ggml_cuda_ballot((int) selected));
+        }
+    }
+
+    __shared__ int warp_counts[256/warp_size];
+    if (lane == 0) {
+        warp_counts[warp] = warp_count;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int total = 0;
+#pragma unroll
+        for (int iw = 0; iw < 256/warp_size; ++iw) {
+            total += warp_counts[iw];
+        }
+        const int64_t list_idx = int64_t(sequence)*gridDim.y + group;
+        chunk_counts_ptr[list_idx*FLASH_ATTN_COMPACT_CHUNKS + chunk_id] = total;
+    }
+
+    ggml_cuda_pdl_lc();
+}
+
+// Pass 2 of multi-block sparse mask compaction: prefix-sum chunk counts, compact non-empty chunks in order, pad -1
+template <int ncols1, bool oob>
+__launch_bounds__(256, 1)
+static __global__ void flash_attn_mask_compact_chunks(
+        const half * mask_ptr, const int32_t * chunk_counts_ptr,
+        int32_t * indices_ptr, int32_t * counts_ptr,
+        const int ne30, const int n_queries, const int n_kv_max, const int chunk_size,
+        const int64_t s31, const int64_t s33) {
+    ggml_cuda_pdl_sync();
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int values_per_lane = 8;
+    const int tid      = threadIdx.x;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
+    const int chunk_id = blockIdx.x;
+    const int group    = blockIdx.y;
+    const int sequence = blockIdx.z;
+
+    const int64_t list_idx = int64_t(sequence)*gridDim.y + group;
+    const int32_t * my_chunk_counts = chunk_counts_ptr + list_idx*FLASH_ATTN_COMPACT_CHUNKS;
+    int32_t * indices = indices_ptr + list_idx*n_kv_max;
+
+    __shared__ int s_counts[FLASH_ATTN_COMPACT_CHUNKS];
+    __shared__ int s_prefix[FLASH_ATTN_COMPACT_CHUNKS];
+    __shared__ int s_total;
+
+    if (tid < FLASH_ATTN_COMPACT_CHUNKS) {
+        s_counts[tid] = my_chunk_counts[tid];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int acc = 0;
+        for (int c = 0; c < FLASH_ATTN_COMPACT_CHUNKS; ++c) {
+            s_prefix[c] = acc;
+            acc += s_counts[c];
+        }
+        s_total = acc;
+    }
+    __syncthreads();
+
+    if (chunk_id == FLASH_ATTN_COMPACT_CHUNKS - 1) {
+        const int count = min(s_total, n_kv_max);
+        for (int i = count + tid; i < n_kv_max; i += blockDim.x) {
+            indices[i] = -1;
+        }
+        if (tid == 0) {
+            counts_ptr[list_idx] = count;
+        }
+    }
+
+    const int my_count = s_counts[chunk_id];
+    const int my_base  = s_prefix[chunk_id];
+    if (my_count > 0 && my_base < n_kv_max) {
+        const int q0 = group*ncols1;
+        const int q1 = min(q0 + ncols1, n_queries);
+        const int c0 = chunk_id * chunk_size;
+        const int c1 = min(c0 + chunk_size, ne30);
+        const half * mask = mask_ptr + sequence*s33 + q0*s31;
+
+        __shared__ int warp_offsets[256/warp_size];
+        __shared__ int row_count;
+        __shared__ int step_count;
+
+        if (tid == 0) {
+            row_count = my_base;
+        }
+        __syncthreads();
+
+        const ggml_cuda_thread_mask_t lane_mask = lane == 0 ? 0 : ((ggml_cuda_thread_mask_t)1 << lane) - 1;
+
+        for (int i0 = c0; i0 < c1; i0 += blockDim.x*values_per_lane) {
+            ggml_cuda_thread_mask_t selected_warp[values_per_lane];
+            int warp_count = 0;
+#pragma unroll
+            for (int item = 0; item < values_per_lane; ++item) {
+                const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+                bool selected = false;
+                if (i < c1) {
+#pragma unroll
+                    for (int q = 0; q < ncols1; ++q) {
+                        selected |= (!oob || q < q1 - q0) && isfinite(__half2float(mask[q*s31 + i]));
+                    }
+                }
+                selected_warp[item] = ggml_cuda_ballot((int) selected);
+                warp_count += ggml_cuda_popc(selected_warp[item]);
+            }
+
+            if (lane == 0) {
+                warp_offsets[warp] = warp_count;
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                int offset = 0;
+#pragma unroll
+                for (int iw = 0; iw < 256/warp_size; ++iw) {
+                    const int cnt = warp_offsets[iw];
+                    warp_offsets[iw] = offset;
+                    offset += cnt;
+                }
+                step_count = offset;
+            }
+            __syncthreads();
+
+            if (step_count > 0) {
+                int warp_item_offset = 0;
+#pragma unroll
+                for (int item = 0; item < values_per_lane; ++item) {
+                    const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+                    const int dst = row_count + warp_offsets[warp] + warp_item_offset + ggml_cuda_popc(selected_warp[item] & lane_mask);
+                    if ((selected_warp[item] & ((ggml_cuda_thread_mask_t)1 << lane)) && dst < n_kv_max) {
+                        indices[dst] = i;
+                    }
+                    warp_item_offset += ggml_cuda_popc(selected_warp[item]);
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    row_count += step_count;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    __syncthreads();
+    ggml_cuda_pdl_lc();
+}
 #endif // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_flash_attn_ext_compact_mask(
+        ggml_cuda_pool & pool,
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
 #ifdef GGML_USE_MUSA
-    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+    GGML_UNUSED_VARS(pool, mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
     GGML_ABORT("sparse flash attention is not supported on MUSA");
 #else
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
-    const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
-    const dim3 block_dim(256, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+    const int n_groups = (n_queries + ncols1 - 1)/ncols1;
+    const int ne30     = int(mask->ne[0]);
+    const size_t n_lists = size_t(n_groups) * size_t(mask->ne[3]);
     // the last group of queries is partial only if ncols1 does not divide n_queries
     GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+
+    if (n_lists < 16 && ne30 >= 16384) {
+        const int chunk_size = ((ne30 + FLASH_ATTN_COMPACT_CHUNKS - 1) / FLASH_ATTN_COMPACT_CHUNKS + 255) & ~255;
+        ggml_cuda_pool_alloc<int32_t> chunk_counts(pool, size_t(FLASH_ATTN_COMPACT_CHUNKS) * n_lists);
+
+        const dim3 grid(FLASH_ATTN_COMPACT_CHUNKS, n_groups, mask->ne[3]);
+        const dim3 block_dim(256, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params(grid, block_dim, 0, stream);
+
+        const auto count_kernel = ncols1 == 1        ? flash_attn_mask_count_chunks<1, false> :
+                                  n_queries % 8 != 0 ? flash_attn_mask_count_chunks<8, true>  :
+                                                       flash_attn_mask_count_chunks<8, false>;
+        ggml_cuda_kernel_launch(count_kernel, launch_params,
+            (const half *) mask->data, chunk_counts.ptr, ne30, n_queries, chunk_size, s31, s33);
+
+        const auto compact_kernel = ncols1 == 1        ? flash_attn_mask_compact_chunks<1, false> :
+                                    n_queries % 8 != 0 ? flash_attn_mask_compact_chunks<8, true>  :
+                                                         flash_attn_mask_compact_chunks<8, false>;
+        ggml_cuda_kernel_launch(compact_kernel, launch_params,
+            (const half *) mask->data, chunk_counts.ptr, indices, counts, ne30, n_queries, n_kv_max, chunk_size, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const dim3 blocks_num(n_groups, mask->ne[3], 1);
+    const dim3 block_dim(256, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                              flash_attn_mask_to_sparse_indices<8, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
-        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
+        (const half *) mask->data, indices, counts, ne30, n_queries, n_kv_max, s31, s33);
     CUDA_CHECK(cudaGetLastError());
 #endif // !defined(GGML_USE_MUSA)
 }
