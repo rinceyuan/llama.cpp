@@ -1771,6 +1771,7 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
+                /* enable_tool_grammar   */ params_base.enable_tool_grammar,
                 /* json_schema           */ params_base.sampling.json_schema
             };
 

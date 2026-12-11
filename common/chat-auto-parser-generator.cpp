@@ -82,7 +82,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     }
 
     bool has_response_format = !inputs.json_schema.empty() && inputs.json_schema.is_object();
-    bool include_grammar = has_response_format || (has_tools &&
+    bool include_grammar = has_response_format || (inputs.enable_tool_grammar && has_tools &&
             ((inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO && (!trigger_marker.empty() || !trigger_pattern.empty())) ||
               inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
 

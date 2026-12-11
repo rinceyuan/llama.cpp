@@ -684,6 +684,7 @@ struct common_params {
 
     bool enable_chat_template = true;
     bool force_pure_content_parser = false;
+    bool enable_tool_grammar = true;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response

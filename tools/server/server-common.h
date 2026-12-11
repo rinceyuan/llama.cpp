@@ -403,6 +403,7 @@ struct server_chat_params {
     std::string media_path;
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
+    bool enable_tool_grammar = true;
     std::string json_schema;
 };
 

@@ -300,6 +300,7 @@ struct common_chat_templates_inputs {
     bool                                  add_bos = false;
     bool                                  add_eos = false;
     bool                                  force_pure_content = false;
+    bool                                  enable_tool_grammar = true;
 };
 
 // marks of common_chat_prompt_part, bit 0 is the same as jinja::MARK_INPUT

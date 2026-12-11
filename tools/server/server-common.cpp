@@ -1773,6 +1773,7 @@ json oaicompat_chat_params_parse(
     }
 
     inputs.force_pure_content = opt.force_pure_content;
+    inputs.enable_tool_grammar = opt.enable_tool_grammar;
 
     // Apply chat template to the list of messages
     common_chat_session_params session_params;

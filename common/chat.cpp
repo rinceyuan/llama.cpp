@@ -1750,6 +1750,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     params.parallel_tool_calls = inputs.parallel_tool_calls;
+    params.enable_tool_grammar = inputs.enable_tool_grammar;
 
     if (params.tools.is_array()) {
         if (params.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && !params.grammar.empty()) {
@@ -2091,8 +2092,11 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     prompt_parts = std::move(applied.prompt);
     result.role  = "assistant";
 
-    grammar_text           = std::move(applied.grammar);
-    grammar_lazy           = applied.grammar_lazy;
+    const bool skip_tool_grammar = !inputs.enable_tool_grammar && !inputs.tools.empty() && inputs.json_schema.empty();
+    if (!skip_tool_grammar) {
+        grammar_text       = std::move(applied.grammar);
+        grammar_lazy       = applied.grammar_lazy;
+    }
     stops                  = std::move(applied.additional_stops);
     generation_prompt_text = applied.generation_prompt;
     thinking_start         = std::move(applied.thinking_start_tag);
@@ -2115,14 +2119,16 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
 
     if (vocab) {
         common_params_sampling resolved;
-        resolved.grammar_lazy = applied.grammar_lazy;
+        resolved.grammar_lazy = grammar_lazy;
         common_sampling_add_preserved_tokens(resolved, vocab, applied.preserved_tokens);
-        common_sampling_add_grammar_triggers(resolved, vocab, std::move(applied.grammar_triggers));
+        if (!skip_tool_grammar) {
+            common_sampling_add_grammar_triggers(resolved, vocab, std::move(applied.grammar_triggers));
+        }
         preserved_tokens = std::move(resolved.preserved_tokens);
         grammar_triggers = std::move(resolved.grammar_triggers);
 
         delimiters.tokenize(vocab);
-    } else {
+    } else if (!skip_tool_grammar) {
         grammar_triggers = std::move(applied.grammar_triggers);
     }
 
