@@ -1896,6 +1896,30 @@ private:
     //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
+    // room kept per sequence for the tokens it may still generate, see kv_unified_must_wait()
+    static constexpr int64_t KV_WAIT_RESERVE = 16384;
+
+    // With a unified KV cache the slots share n_ctx cells. A long prompt started next to a long sequence that
+    // another slot is still processing can fill the cache midway, and decode() then fails every active request.
+    // Idle slots do not count, they are saved and cleared when the task launches (cache_idle_slots).
+    bool kv_unified_must_wait(const server_slot & slot, const server_task & task) const {
+        int64_t used = 0;
+        int     n_busy = 0;
+        for (const auto & other : slots) {
+            if (other.id == slot.id || !other.is_processing()) {
+                continue;
+            }
+            int64_t n = other.prompt.n_tokens();
+            if (other.task) {
+                n = std::max<int64_t>(n, other.task->n_tokens());
+            }
+            used += n + KV_WAIT_RESERVE;
+            ++n_busy;
+        }
+        // a prompt that cannot fit even alone is rejected at launch, waiting would not help
+        return n_busy > 0 && task.n_tokens() < n_ctx && used + task.n_tokens() + KV_WAIT_RESERVE > n_ctx;
+    }
+
     bool try_clear_idle_slots() {
         bool res = false;
 
@@ -3076,6 +3100,13 @@ private:
                             queue_tasks.defer(std::move(task));
                             break;
                         }
+                    }
+
+                    if (params_base.kv_unified && !task.is_parent() && kv_unified_must_wait(*slot, task)) {
+                        SRV_WRN("task %d needs %d tokens, which do not fit next to the requests in progress (n_ctx = %d), "
+                                "it waits for them to finish\n", id_task, task.n_tokens(), n_ctx);
+                        queue_tasks.defer(std::move(task));
+                        break;
                     }
 
                     // the task is not deferred past this point
